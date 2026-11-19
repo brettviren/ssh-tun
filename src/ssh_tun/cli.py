@@ -14,7 +14,7 @@ from pathlib import Path
 
 import click
 
-from ssh_tun import __version__, edit, ssh, units
+from ssh_tun import __version__, edit, ssh, units, viz
 from ssh_tun import config as config_mod
 from ssh_tun.config import KEEPS, Config, ConfigError, Host, Link
 from ssh_tun.supervise import Supervisor, dur, read_state
@@ -252,6 +252,44 @@ def hosts(c: Ctx) -> None:
         click.echo(f"{mark} {h.name:14} {','.join(h.tags):24}{extra}")
     if not here.declared:
         click.echo(f"(this host, {here.name}, isn't declared: it matches tunnels only by name or *)")
+
+
+@cli.command()
+@click.argument("tunnels", nargs=-1)
+@click.option("-o", "--output", type=click.Path(path_type=Path),
+              help="Write a .png, .pdf, .svg or .dot file [default: DOT on stdout].")
+@click.option("-T", "--format", "fmt", type=click.Choice(viz.FORMATS), help="Format, if not the file's suffix.")
+@click.option("-g", "--group", "groups", multiple=True, metavar="TAG[,TAG]",
+              help="Box hosts with these tags together, e.g. -g home,work.")
+@click.option("--all-hosts", is_flag=True, help="Also show hosts no tunnel touches.")
+@click.option("--labels", is_flag=True, help="Label each arrow with its tunnel and -L/-R.")
+@pass_ctx
+def viz_cmd(c: Ctx, tunnels: tuple[str, ...], output: Path | None, fmt: str | None, groups, all_hosts: bool,
+            labels: bool) -> None:
+    """Draw the configured tunnels of every host (needs GraphViz's `dot`).
+
+    Hosts are boxes listing their ports; arrows go from where a forward
+    listens to the service it leads to, one color per tunnel.  Name
+    TUNNELS to draw only those.
+
+    \b
+    ssh-tun viz -o tunnels.pdf -g home,work
+    """
+    for t in tunnels:
+        if t not in c.cfg.tunnels:
+            raise click.ClickException(f"no tunnel {t!r}")
+    tags = [t.strip() for g in groups for t in g.split(",") if t.strip()]
+    dot = viz.to_dot(c.cfg, list(tunnels), tags, all_hosts, labels)
+    if output is None and fmt in (None, "dot"):
+        click.echo(dot, nl=False)
+        return
+    if output is None:
+        raise click.UsageError("-T png/pdf/svg needs -o FILE")
+    try:
+        viz.render(dot, output, fmt)
+    except (ValueError, RuntimeError) as e:
+        raise click.ClickException(str(e)) from None
+    click.echo(f"wrote {output}")
 
 
 @cli.command("ssh-config")

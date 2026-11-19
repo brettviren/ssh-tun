@@ -103,6 +103,8 @@ ssh-tun hosts
 ssh-tun edit               $EDITOR, then check and sync
 ssh-tun sync [-n]          make this host's units match the config
 ssh-tun check              config, port clashes, stray forwards in your ssh config, setup
+ssh-tun ports [NAME] [-r]  whether the links' ports are in use, here and (-r) on the far side
+ssh-tun viz [-o FILE]      draw every host's tunnels (.png, .pdf, .svg; DOT on stdout)
 ssh-tun install|uninstall
 ssh-tun run LINK           the supervisor the units run; usable by hand or under supervisord
 ssh-tun ssh-config         the aliases that land on this host
@@ -126,6 +128,28 @@ That directory is on systemd's search path and, unlike
 - **Removed link:** stops, disables and deletes the unit.
 - **Links you stopped with `down`** stay down until `up`, the next login, or
   a change to that link.
+
+## Drawing the tunnels
+
+```sh
+ssh-tun viz -o tunnels.pdf -g home,work     # needs GraphViz's `dot`
+```
+
+Each host is a box listing its ports:
+
+- **White ports** are tunnel entrances, where a forward listens.
+- **Blue ports** are the services forwards lead to. Well-known ports are
+  named.
+- **Red ports** are wanted by two links on the same host.
+
+Each forward is an arrow from its entrance to its service, in the tunnel's
+color. Solid arrows are `-L` and dashed ones are `-R`. ssh clients are
+placed left of the hosts they connect to. Other options:
+
+- `-g TAG,TAG` boxes hosts by tag.
+- Naming tunnels draws only those.
+- `--labels` writes the tunnel name on each arrow.
+- In SVG, hovering over an arrow shows its forward.
 
 ## Reconnecting
 
