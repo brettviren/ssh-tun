@@ -1,0 +1,27 @@
+[project]
+name = "ssh-tun"
+version = "0.1.0"
+description = "Persistent ssh tunnels from one config shared by all your hosts, kept up by systemd with slow backoff"
+readme = "README.md"
+authors = [{ name = "Brett Viren", email = "brett.viren@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = ["click>=8.1", "tomlkit>=0.12"]
+
+[project.scripts]
+ssh-tun = "ssh_tun.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ssh_tun"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

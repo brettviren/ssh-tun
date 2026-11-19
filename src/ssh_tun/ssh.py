@@ -1,0 +1,115 @@
+"""The ssh command lines ssh-tun runs."""
+
+from __future__ import annotations
+
+import functools
+import logging
+import re
+import subprocess
+
+from ssh_tun.config import Host, Link, Settings
+
+log = logging.getLogger(__name__)
+
+
+@functools.cache
+def version(ssh: str = "ssh") -> tuple[int, int]:
+    """OpenSSH's (major, minor), or (0, 0) if unknown."""
+    try:
+        out = subprocess.run([ssh, "-V"], capture_output=True, text=True, timeout=10).stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return (0, 0)
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def tag_args(settings: Settings, tag: str) -> list[str]:
+    """``-P TAG`` lets your ssh config ``Match tagged ssh-tun*``; it needs OpenSSH 9.4."""
+    return ["-P", tag] if version(settings.ssh) >= (9, 4) else []
+
+
+def base_argv(settings: Settings, extra: list[str] = ()) -> list[str]:
+    """ssh with options for an unattended connection of its own."""
+    opts = {
+        "BatchMode": "yes",  # never prompt: fail, and back off
+        "ConnectTimeout": settings.connect_timeout,
+        "ServerAliveInterval": settings.alive_interval,
+        "ServerAliveCountMax": settings.alive_count,
+        "ControlMaster": "no",  # neither share nor become a master for your sessions
+        "ControlPath": "none",
+        "ForwardX11": "no",
+        "ForwardAgent": "no",
+        "PermitLocalCommand": "no",
+        "LogLevel": "VERBOSE",  # "Authenticated to ..." tells us when it's up
+    }
+    argv = [settings.ssh]
+    for k, v in opts.items():
+        argv += ["-o", f"{k}={v}"]
+    return argv + list(settings.ssh_options) + list(extra)
+
+
+def tunnel_argv(link: Link, settings: Settings) -> list[str]:
+    argv = base_argv(settings, link.tunnel.ssh_options)
+    argv[1:1] = ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes"]
+    argv[1:1] = tag_args(settings, f"ssh-tun-{link.tunnel.name}")
+    return argv + link.forward_args() + [link.dst.ssh]
+
+
+def config_forwards(settings: Settings, dst: Host, tag: str = "") -> list[str]:
+    """Forwards your ssh config adds to every connection to ``dst``.
+
+    ssh would add them to the tunnel's own, and ExitOnForwardFailure makes
+    the tunnel fail whenever another session already holds one of them.
+    """
+    argv = [settings.ssh, "-G", *(tag_args(settings, tag) if tag else []), dst.ssh]
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.debug("%s: %s", argv, e)
+        return []
+    return [line for line in out.splitlines() if line.split(" ", 1)[0] in
+            ("localforward", "remoteforward", "dynamicforward")]  # fmt: skip
+
+
+# Run with `sh -s` on the far side (your login shell may not be POSIX).  It
+# kills only your own sshd *session* processes without a tty ("sshd: you@notty",
+# what a dropped tunnel leaves behind) that listen on one of the ports.
+RECLAIM_SH = r"""
+for port in {ports}; do
+  for pid in $(ss -Hltnp "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+    [ -O /proc/$pid ] || continue
+    cmd=$(tr '\0' ' ' < /proc/$pid/cmdline)
+    case "$cmd" in
+      sshd*@notty*) echo "port $port: killing stale $pid ($cmd)"; kill $pid ;;
+      *) echo "port $port: held by $pid ($cmd), leaving it" ;;
+    esac
+  done
+done
+"""
+
+
+def reclaim(link: Link, settings: Settings, ports: list[int]) -> str:
+    """Free remote ports a dead connection of ours still holds.  Returns what happened."""
+    argv = base_argv(settings, link.tunnel.ssh_options) + [link.dst.ssh, "sh", "-s"]
+    script = RECLAIM_SH.format(ports=" ".join(str(p) for p in ports))
+    log.debug("reclaim: %s", argv)
+    try:
+        r = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"reclaim failed: {e}"
+    out = (r.stdout + r.stderr).strip()
+    lines = [ln for ln in out.splitlines() if not ln.startswith("Authenticated to")]
+    return "\n".join(lines) or "nothing found holding them"
+
+
+def local_holder(port: int) -> str:
+    """Who listens on a local TCP port (only your own processes are named)."""
+    try:
+        out = subprocess.run(["ss", "-Hltnp", f"sport = :{port}"], capture_output=True, text=True,
+                             timeout=10).stdout  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
+    if m:
+        return f"{m.group(1)} pid {m.group(2)}"
+    return "another user's process" if out.strip() else ""

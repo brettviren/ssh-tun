@@ -1,0 +1,122 @@
+# ~/.config/ssh-tun/config.toml: one file for every host (shared with vcsh).
+#
+# Each host runs the tunnels whose `from` matches it: one ssh process per
+# tunnel and destination host, a "link" named TUNNEL.HOST, kept by a systemd
+# user unit.  `ssh-tun install` once per host; after that, edits to this file
+# (yours, or a `vcsh pull`) are applied by `ssh-tun sync` automatically.
+
+# [settings]                 # defaults shown
+# backoff_min = 10           # seconds to wait after a failure ...
+# backoff_max = 900          # ... doubling up to this
+# backoff_factor = 2
+# stable_after = 60          # a connection that lasted this long resets the wait
+# attempt_gap = 5            # between ANY two ssh attempts by ssh-tun on a host
+#                            # (none of these can go below 5)
+# connect_timeout = 30
+# alive_interval = 30        # ServerAliveInterval: notice a dead link in ~90s
+# alive_count = 3
+# ssh_options = []           # added to every tunnel's ssh
+# ssh_include = "~/.ssh/config.ssh-tun"   # generated Host aliases, per host
+# reclaim = true             # free remote ports a dropped connection still holds
+
+# ---- hosts ------------------------------------------------------------------
+# Tags are classes of hosts.  Selectors in tunnels combine them:
+#   "seat"            hosts tagged seat (or named seat)
+#   "home+seat"       tagged home AND seat
+#   "work+!laptop"    work but not laptop
+#   "haiku, hokum"    either (a list of strings works too)
+#   "*"               every declared host
+# `id` is a number for port arithmetic (from_id, to_id in vars).  It only has
+# to be unique among the hosts that take the same place in a tunnel.
+# `ssh` is the destination for tunnels TO the host (default: its name; your
+# ~/.ssh/config supplies HostName, ProxyJump and the rest).
+
+[hosts.haiku]
+tags = ["home", "desktop", "seat"]
+id = 1
+
+[hosts.hokum]
+tags = ["home", "laptop", "seat"]
+id = 3
+
+[hosts.yozen]
+tags = ["home", "desktop", "yoko"]
+
+[hosts.yokoga]
+tags = ["home", "laptop", "yoko"]
+
+[hosts.yobox]
+tags = ["home", "desktop"]
+
+[hosts.hierocles]
+tags = ["work", "desktop", "seat"]
+id = 0
+
+[hosts.heather]
+tags = ["work", "laptop", "seat"]
+
+[hosts.wcgpu0]
+tags = ["work", "desktop"]
+id = 1
+
+# ---- tunnels ----------------------------------------------------------------
+# local / remote / dynamic: forwards exactly as for ssh -L / -R / -D, seen from
+# the `from` host (local listens there, remote listens on the `to` host).
+# {expr} in them is integer arithmetic over from_id, to_id and vars; {from}
+# and {to} are the host names.
+#
+# keep = "always"   enabled: up from login (from boot with `loginctl enable-linger`)
+#        "session"  up with your graphical session (needs a session manager that
+#                   starts graphical-session.target)
+#        "manual"   `ssh-tun up NAME` / `ssh-tun down NAME`
+# Whatever the mode, a link that is up is reconnected after failures, slowly.
+
+# syncthing's sync protocol, both ways, between each home seat and each work
+# desktop.  Ports: 22000 + 10*to_id + from_id, so
+#   haiku <-> hierocles 22001   hokum <-> hierocles 22003
+#   haiku <-> wcgpu0    22011   hokum <-> wcgpu0    22013
+# (`ssh-tun ls -a` lists them all).  In syncthing, give each side the other's
+# device address tcp://127.0.0.1:PORT: the same port works on both ends.
+[tunnels.syncthing]
+description = "syncthing sync protocol, both directions"
+from = "home+seat"
+to = "work+desktop"
+keep = "always"
+vars = { port = "22000 + 10*to_id + from_id" }
+local = ["{port}:localhost:22000"]
+remote = ["{port}:localhost:22000"]
+
+# haiku's sshd (and so its gitea) for work desktops, where `ssh gitea-home`
+# or a git remote like gogs@gitea-home:me/repo.git reaches it.
+[tunnels.gitea-home]
+description = "haiku's sshd, as gitea-home on work desktops"
+from = "haiku"
+to = "work+desktop"
+keep = "always"
+remote = ["2222:localhost:22"]
+# Written into ~/.ssh/config.ssh-tun on the hosts where the tunnel lands:
+alias = { name = "gitea-home", port = 2222 }
+# alias = { name = "gitea-home", port = 2222, user = "gogs", options = { ForwardX11 = "no" } }
+
+# Work mail servers for a local mail client: IMAPS, IMAP, SMTP.
+[tunnels.mail]
+from = "seat"
+to = "hierocles"
+keep = "always"              # or "manual", to bring it up only when wanted
+local = ["1993:localhost:993", "1143:localhost:143", "2525:localhost:25"]
+
+# The work HTTP proxy (squid), for foxyproxy.
+[tunnels.http-proxy]
+from = "seat"
+to = "hierocles"
+keep = "always"
+local = ["3128:localhost:3128"]
+
+# agentsview's PostgreSQL on haiku, when wanted (was `LocalForward 5432` under
+# `Host haiku`).  It conflicts with a local PostgreSQL.
+# [tunnels.pg-haiku]
+# from = "seat"
+# to = "haiku"
+# local = ["5432:localhost:5432"]
+
+# web-ui (aggregated local web UIs) runs its own tunnels: see web-ui.
