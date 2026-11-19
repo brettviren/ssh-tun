@@ -1,28 +1,20 @@
 # ssh-tun
 
-Persistent ssh tunnels, from one config file that all your hosts share.
+A command line persistent ssh tunnel manager.
 
-- **One file, every host.** Hosts carry tags (`home`, `work`, `seat`, ...).
-  A tunnel rule names the hosts it runs *from* and the hosts it goes *to*
-  using those tags. Each host runs the rules that match it. You can share
-  the file with vcsh, git or syncthing.
-- **Kept up, slowly.** Each tunnel runs under a systemd user unit. After a
-  failure, ssh-tun waits 10s before retrying, doubling the wait each time up
-  to 15 minutes. All attempts on a host also pass one gate that spaces them
-  at least 5s apart. Nothing makes it retry faster, so a broken tunnel can't
-  look like a password-guessing attack to a site's intrusion detection.
-- **Out of your ssh config.** Forwards go on the tunnel's own command line,
-  not in `~/.ssh/config`, so your ordinary `ssh host` sessions never fight
-  the tunnels for ports.
-- **Edits apply themselves.** `ssh-tun add/rm/host` edit the file and keep
-  your comments. With `ssh-tun install`, a systemd path unit runs `ssh-tun
-  sync` whenever the file changes, whether you edited it or `vcsh pull`
-  changed it.
+- Define your hosts and group them with tags.
+- Define rules for tunnels in terms of hosts or tags.
+- Gently retry connections with back-off on failure.
+- Integrate with systemd for persistency.
+- A single configuration file can be shared between hosts and separate from `~/.ssh/config/`.
+- Share single command across hosts, updates are noticed.
 
 ## Install
 
 ```sh
-uv tool install --editable ~/dev/ssh-tun     # on each host
+                                              # on each host
+uv tool install git+https://github.com/brettviren/ssh-tun 
+
 ssh-tun install                               # watch the config, start what's due
 loginctl enable-linger                        # optional: `always` tunnels from boot, not login
 ```
@@ -33,8 +25,9 @@ missing credential fails and the tunnel backs off. It doesn't hang.
 
 ## Config
 
-`~/.config/ssh-tun/config.toml` (override with `-c` or `$SSH_TUN_CONFIG`).
-`examples/config.toml` is a complete, commented example.
+Use CLI or edit config file which defaults to `~/.config/ssh-tun/config.toml` or
+set with `-c` or `$SSH_TUN_CONFIG`.  `examples/config.toml` provides a commented
+example.
 
 ```toml
 [hosts.haiku]
