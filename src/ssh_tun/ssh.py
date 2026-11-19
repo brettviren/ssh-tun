@@ -102,14 +102,53 @@ def reclaim(link: Link, settings: Settings, ports: list[int]) -> str:
     return "\n".join(lines) or "nothing found holding them"
 
 
-def local_holder(port: int) -> str:
-    """Who listens on a local TCP port (only your own processes are named)."""
+def parse_ss(out: str) -> dict[int, list[tuple[str, int | None]]]:
+    """``ss -Hltne`` output: port -> [(address, uid)] of TCP listeners."""
+    res: dict[int, list[tuple[str, int | None]]] = {}
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or ":" not in fields[3]:
+            continue
+        addr, _, port = fields[3].rpartition(":")
+        if not port.isdigit():
+            continue
+        m = re.search(r"\buid:(\d+)", line)
+        res.setdefault(int(port), []).append((addr, int(m.group(1)) if m else None))
+    return res
+
+
+def local_listeners() -> dict[int, list[tuple[str, int | None]]]:
     try:
-        out = subprocess.run(["ss", "-Hltnp", f"sport = :{port}"], capture_output=True, text=True,
-                             timeout=10).stdout  # fmt: skip
+        return parse_ss(subprocess.run(["ss", "-Hltne"], capture_output=True, text=True, timeout=10).stdout)
     except (OSError, subprocess.TimeoutExpired):
-        return ""
-    m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
-    if m:
-        return f"{m.group(1)} pid {m.group(2)}"
-    return "another user's process" if out.strip() else ""
+        return {}
+
+
+def remote_listeners(dst: Host, settings: Settings, extra: list[str] = ()) -> tuple[int, dict]:
+    """(your uid there, its TCP listeners), over one ssh connection."""
+    argv = base_argv(settings, extra) + [dst.ssh, "id -u; ss -Hltne"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e)) from None
+    first, _, rest = r.stdout.partition("\n")
+    if r.returncode or not first.strip().isdigit():
+        err = [ln for ln in r.stderr.splitlines() if not ln.startswith("Authenticated to")]
+        raise RuntimeError("; ".join(err) or f"ssh exited {r.returncode}")
+    return int(first), parse_ss(rest)
+
+
+def describe(entries: list[tuple[str, int | None]], my_uid: int | None) -> str:
+    """Who holds a port, as far as an unprivileged user can tell.
+
+    ssh (client and server) makes itself undumpable, which hides its open
+    files even from its own user, so ``ss -p`` can't name it: the owner's
+    uid is all there is.
+    """
+    if not entries:
+        return "free"
+    uids = {u for _, u in entries}
+    if uids == {my_uid}:
+        return "in use by one of your processes"
+    return "in use by " + ", ".join("unknown" if u is None else "you" if u == my_uid else f"uid {u}"
+                                    for u in sorted(uids, key=str))  # fmt: skip

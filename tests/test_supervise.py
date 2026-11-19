@@ -162,3 +162,36 @@ def test_gate_spaces_attempts_across_threads(tmp_path):
     times.sort()
     assert all(b - a >= 0.19 for a, b in itertools.pairwise(times)), times
     assert json.loads((tmp_path / "gate").read_text()) == pytest.approx(times[-1], abs=0.05)
+
+
+SS = """LISTEN 0 128 127.0.0.1:22001 0.0.0.0:* uid:1000 ino:1 sk:1 cgroup:/x <->
+LISTEN 0 128 [::1]:22001 [::]:* uid:1000 ino:2 sk:2
+LISTEN 0 128 0.0.0.0:3128 0.0.0.0:* uid:13 ino:3 sk:3
+LISTEN 0 128 *:22 *:* ino:4 sk:4
+"""
+
+
+def test_parse_ss_and_describe():
+    from ssh_tun.ssh import describe, parse_ss
+
+    got = parse_ss(SS)
+    assert got[22001] == [("127.0.0.1", 1000), ("[::1]", 1000)] and got[22] == [("*", None)]
+    assert describe(got[22001], 1000) == "in use by one of your processes"
+    assert describe(got[3128], 1000) == "in use by uid 13"
+    assert describe([], 1000) == "free"
+
+
+def test_busy_local_names_the_cause(fake, monkeypatch):
+    from ssh_tun import supervise
+    from ssh_tun.config import load
+
+    monkeypatch.setattr(supervise.ssh, "local_listeners", lambda: {22001: [("127.0.0.1", os.getuid())],
+                                                                   1993: [("127.0.0.1", os.getuid())]})
+    text = config_path().read_text() + '\n[hosts.w2]\nid = 1\n[tunnels.st2]\nfrom = "haiku"\nto = "w2"\n' \
+        'local = ["22001:localhost:22000"]\n'
+    config_path().write_text(text)
+    cfg = load()
+    link = cfg.link("st.w", cfg.host("haiku"))
+    foreign, clash = supervise.busy_local({22001, 1993}, cfg, link)
+    assert foreign == "1993 (not this tunnel's: your ssh config adds it; in use by one of your processes)"
+    assert clash == "22001 (also forwarded by st2.w2: a config clash, see `ssh-tun check`)"

@@ -166,7 +166,7 @@ class Supervisor:
                 failures = 0 if att.uptime >= s.stable_after * self.scale else failures
                 failures += 1
                 delay = min(s.backoff_min * s.backoff_factor ** (failures - 1), s.backoff_max)
-                why = self._explain(att)
+                why = self._explain(att, cfg, link)
                 if att.stale_remote and link.tunnel.reclaim:
                     ports = sorted(p for p in att.stale_remote if p in link.remote_ports())
                     if ports:
@@ -224,15 +224,33 @@ class Supervisor:
         self.proc = None
         return att
 
-    def _explain(self, att: Attempt) -> str:
+    def _explain(self, att: Attempt, cfg: Config, link: Link) -> str:
         if att.stale_remote:
             return f"couldn't listen on its remote port(s) {sorted(att.stale_remote)} (in use there)"
         if att.busy_local:
-            who = [f"{p} ({ssh.local_holder(p) or 'unknown'})" for p in sorted(att.busy_local)]
-            return f"couldn't listen on local port(s) {', '.join(who)}"
+            return f"couldn't listen on local port(s) {'; '.join(busy_local(att.busy_local, cfg, link))}"
         up = f" after {dur(att.uptime)} up" if att.connected else ""
         last = f": {att.last_line}" if att.last_line else ""
         return f"exited ({att.rc}){up}{last}"
+
+
+def busy_local(ports, cfg: Config, link: Link) -> list[str]:
+    """Why each local port couldn't be bound, as best we can tell."""
+    mine = set(link.listeners())
+    held = ssh.local_listeners()
+    out = []
+    for p in sorted(ports):
+        key = (link.src.name, f"tcp:{p}")
+        holder = ssh.describe(held.get(p, []), os.getuid())
+        if key not in mine:
+            out.append(f"{p} (not this tunnel's: your ssh config adds it; {holder})")
+            continue
+        rivals = [lk.name for lk in cfg.links(link.src) if lk.name != link.name and key in lk.listeners()]
+        if rivals:
+            out.append(f"{p} (also forwarded by {', '.join(rivals)}: a config clash, see `ssh-tun check`)")
+        else:
+            out.append(f"{p} ({holder})")
+    return out
 
 
 def dur(sec: float) -> str:

@@ -62,12 +62,17 @@ class Ctx:
             if not quiet:
                 click.echo(str(change))
 
+    def warn_clashes(self) -> None:
+        for msg in self.cfg.collisions():
+            click.echo(f"warning: {msg}", err=True)
+
     def edited(self, doc, no_sync: bool) -> None:
         try:
             self._cfg = edit.save(self.path, doc)
         except ConfigError as e:
             raise click.ClickException(f"not saved: {e}") from None
         click.echo(f"saved {self.path}")
+        self.warn_clashes()
         if not no_sync:
             self.sync()
 
@@ -157,6 +162,57 @@ def ls_cmd(c: Ctx, every: bool, as_json: bool) -> None:
     for r in rows:
         cells = [(r[k] if k != "state" or len(r[k]) <= 40 else r[k][:39] + "…").ljust(width[k]) for k in cols]
         click.echo("  ".join(cells).rstrip())
+    c.warn_clashes()
+
+
+@cli.command()
+@click.argument("names", nargs=-1)
+@click.option("-r", "--remote", is_flag=True, help="Also look on the far side (one ssh login per host).")
+@pass_ctx
+def ports(c: Ctx, names: tuple[str, ...], remote: bool) -> None:
+    """Which of the links' ports are in use, here and (-r) on the far side.
+
+    "yours" is the best an unprivileged user can tell: ssh hides its open
+    files even from you, so `ss -p` can't say which process holds a port.
+    `sudo ss -ltnp 'sport = :PORT'` can.
+    """
+    cfg, here = c.cfg, c.host
+    links = c.select(names) if names else cfg.links(here)
+    claims: dict[tuple[str, str], list[str]] = {}
+    for lk in cfg.all_links():
+        for key in lk.listeners():
+            claims.setdefault(key, []).append(lk.name if lk.src.name == here.name else f"{lk.name}@{lk.src.name}")
+    sides: dict[str, tuple[int | None, dict] | str] = {here.name: (os.getuid(), ssh.local_listeners())}
+    if remote:
+        for dst in {lk.dst.name: lk.dst for lk in links}.values():
+            try:
+                sides[dst.name] = ssh.remote_listeners(dst, cfg.settings)
+            except RuntimeError as e:
+                sides[dst.name] = f"couldn't look: {e}"
+    rows = []
+    for lk in links:
+        for host_name, lis in lk.listeners():
+            if not lis.startswith("tcp:"):
+                continue
+            port = int(lis[4:])
+            side = sides.get(host_name)
+            if side is None:
+                state = "(use -r to look)"
+            elif isinstance(side, str):
+                state = side
+            else:
+                state = ssh.describe(side[1].get(port, []), side[0])
+            others = [n for n in claims.get((host_name, lis), []) if n != lk.name]
+            if others:
+                state += f"; CLASH: also wanted by {', '.join(others)}"
+            rows.append((lk.name, host_name, str(port), state))
+    if not rows:
+        click.echo("no ports")
+        return
+    head = ("LINK", "ON", "PORT", "STATE")
+    w = [max(len(r[i]) for r in [head, *rows]) for i in range(3)]
+    for r in [head, *rows]:
+        click.echo(f"{r[0]:{w[0]}}  {r[1]:{w[1]}}  {r[2]:>{w[2]}}  {r[3]}")
 
 
 @cli.command()
@@ -305,6 +361,7 @@ def edit_cmd(c: Ctx, no_sync: bool) -> None:
         c._cfg = config_mod.load(c.path)
     except ConfigError as e:
         raise click.ClickException(f"{e}\n(the file is saved; fix it with `ssh-tun edit`)") from None
+    c.warn_clashes()
     if not no_sync:
         c.sync()
 
