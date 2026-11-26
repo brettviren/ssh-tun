@@ -165,15 +165,19 @@ def sync(cfg: Config, host: Host, sysctl: Systemctl, argv0: list[str], dry_run: 
             enabled = False
         if lk.keep != "manual" and not enabled:
             do(u, "enabled", "enable", u)
-        if st.get("ActiveState") in ACTIVE:
-            do(u, "restarted", "restart", u)
-        elif lk.keep == "always" and old_keep != "always":
-            do(u, "started", "start", u)
-        elif lk.keep == "session" and old_keep != "session":
+        running = st.get("ActiveState") in ACTIVE
+        if lk.keep == "session" and (running or old_keep != "session"):
             if session_up is None:
                 session_up = sysctl.is_active("graphical-session.target")
-            if session_up:
-                do(u, "started", "start", u)
+            if not session_up:
+                # A session link runs only within a graphical session.
+                if running:
+                    do(u, "stopped", "stop", u)
+                continue
+        if running:
+            do(u, "restarted", "restart", u)
+        elif lk.keep == "always" and old_keep != "always" or lk.keep == "session" and old_keep != "session":
+            do(u, "started", "start", u)
     return out + sync_ssh_include(cfg, host, dry_run)
 
 

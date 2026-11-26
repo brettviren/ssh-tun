@@ -80,6 +80,25 @@ def test_remove_and_keep_changes(tmp_path):
     assert proxy not in s.active
 
 
+def test_running_link_to_session_without_session_is_stopped(tmp_path):
+    """always -> session while no graphical session is up: stop it, don't restart it."""
+    s = FakeSystemctl()
+    sync(tmp_path, s)
+    proxy = "ssh-tun-http-proxy.hierocles.service"
+    assert proxy in s.active
+    doc = tomlkit.parse(example_text(tmp_path))
+    doc["tunnels"]["http-proxy"]["keep"] = "session"
+    changes = sync(tmp_path, s, text=tomlkit.dumps(doc))
+    assert f"stopped: {proxy}" in changes and f"restarted: {proxy}" not in changes
+    assert proxy not in s.active and proxy in s.enabled
+    # With the session up, a changed session link that is running is restarted.
+    s.session = True
+    s.active.add(proxy)
+    doc["tunnels"]["http-proxy"]["local"] = ["3129:localhost:3128"]
+    changes = sync(tmp_path, s, text=tomlkit.dumps(doc))
+    assert f"restarted: {proxy}" in changes
+
+
 def test_session_started_when_session_is_up(tmp_path):
     s = FakeSystemctl(session=True)
     text = example_text(tmp_path).replace('keep = "always"', 'keep = "session"')
