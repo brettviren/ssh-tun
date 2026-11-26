@@ -9,12 +9,13 @@ import time
 import pytest
 
 from ssh_tun.config import config_path
-from ssh_tun.supervise import Supervisor, gate, read_state, state_path
+from ssh_tun.supervise import Supervisor, control_path, gate, read_state, state_path
 
 SCALE = 0.01  # 5s floor -> 50ms, backoff_min 10s -> 100ms
 
 FAKE_SSH = r"""#!/bin/sh
 case " $* " in
+  *" -O "*) echo "$*" >> "$FAKE/ops"; [ -f "$FAKE/op-fail" ] && { echo "mux_client_forward: forwarding request failed" >&2; exit 255; }; exit 0;;
   *" -V "*) echo "OpenSSH_8.7p1, fake" >&2; exit 0;;
   *" -G "*) [ -f "$FAKE/config-forwards" ] && cat "$FAKE/config-forwards"; exit 0;;
   *" sh -s "*) cat > "$FAKE/reclaim-script"; echo "$*" >> "$FAKE/reclaims";
@@ -90,7 +91,8 @@ def test_args_and_state(fake):
     run_for(0.6, during=(0.4, lambda: seen.update(read_state("st.w"))))
     line = (fake / "attempts").read_text()
     assert "-N -o ExitOnForwardFailure=yes" in line and "-o BatchMode=yes" in line
-    assert "-o ControlPath=none" in line and "-L 22001:localhost:22000 -R 22001:localhost:22000 w" in line
+    assert f"-o ControlMaster=yes -o ControlPath={control_path('st.w')}" in line and "-o ControlPersist=no" in line
+    assert "-L 22001:localhost:22000 -R 22001:localhost:22000 w" in line
     assert "-P" not in line.split()  # OpenSSH 8.7 has no tags
     assert seen["state"] == "up" and seen["pid"] == os.getpid()
     assert len(attempts(fake)) == 1
@@ -162,3 +164,50 @@ def test_gate_spaces_attempts_across_threads(tmp_path):
     times.sort()
     assert all(b - a >= 0.19 for a, b in itertools.pairwise(times)), times
     assert json.loads((tmp_path / "gate").read_text()) == pytest.approx(times[-1], abs=0.05)
+
+
+def _edit_forwards(local):
+    text = config_path().read_text().replace('local = ["22001:localhost:22000"]', f"local = {local!r}".replace("'", '"'))
+    config_path().write_text(text)
+
+
+def test_reload_adds_and_cancels_forwards_live(fake):
+    """HUP with only forwards changed: -O forward / -O cancel on the master, no reconnect."""
+    (fake / "mode").write_text("up")
+
+    def change():
+        _edit_forwards(["22002:localhost:80"])
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    run_for(2.5, during=(0.5, change))
+    ops = (fake / "ops").read_text().splitlines()
+    ctl = control_path("st.w")
+    assert ops == [f"-o BatchMode=yes -o ControlPath={ctl} -O cancel -L 22001:localhost:22000 w",
+                   f"-o BatchMode=yes -o ControlPath={ctl} -O forward -L 22002:localhost:80 w"]
+    assert len(attempts(fake)) == 1  # the connection stayed up
+
+
+def test_reload_reconnects_when_forward_refused(fake):
+    (fake / "mode").write_text("up")
+    (fake / "op-fail").write_text("")
+
+    def change():
+        _edit_forwards(["22002:localhost:80"])
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    run_for(2.5, during=(0.5, change))
+    lines = (fake / "attempts").read_text().splitlines()
+    assert len(lines) == 2 and "-L 22002:localhost:80" in lines[1]  # reconnected at once, new forwards
+
+
+def test_reload_reconnects_when_ssh_options_change(fake):
+    (fake / "mode").write_text("up")
+
+    def change():
+        config_path().write_text(config_path().read_text().replace('keep = "always"', 'keep = "always"\nssh_options = ["-4"]'))
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    run_for(2.5, during=(0.5, change))
+    assert not (fake / "ops").exists()
+    lines = (fake / "attempts").read_text().splitlines()
+    assert len(lines) == 2 and " -4 " in lines[1]

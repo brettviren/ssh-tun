@@ -7,7 +7,14 @@ the reclaim connections) passes one gate that spaces them at least
 ``attempt_gap`` seconds apart.  Neither can go below 5 seconds.
 
 Signals: TERM/INT stop; USR1 retries now (``ssh-tun up`` on a running link),
-still through the gate.
+still through the gate; HUP (``systemctl --user reload``, from ``ssh-tun
+sync``) rereads the config.
+
+The ssh runs as the master of a private control socket, so a HUP that only
+adds or removes forwards applies them to the live connection (``ssh -O
+forward`` / ``-O cancel``) and the link's other connections carry on.  Any
+other change, or a forward the master refuses, reconnects at once (through
+the gate, without backoff).
 """
 
 from __future__ import annotations
@@ -36,6 +43,11 @@ _LOCAL_FAIL = re.compile(r"(?:bind \[?[^\]]*\]?:(\d+): Address already in use|ca
 
 def state_path(link_name: str) -> Path:
     return runtime_dir() / f"{link_name}.json"
+
+
+def control_path(link_name: str) -> Path:
+    """The link's own ssh control socket (never shared with your sessions)."""
+    return runtime_dir() / f"{link_name}.ctl"
 
 
 def read_state(link_name: str) -> dict:
@@ -92,6 +104,11 @@ class Supervisor:
         self.wake = threading.Event()
         self.proc: subprocess.Popen | None = None
         self.state: dict = {"pid": os.getpid(), "link": link_name}
+        self.control = control_path(link_name)
+        self.reload = threading.Event()
+        self.reconnect = False  # the next end of ssh is ours: no backoff
+        self.live: tuple[Config, Link] | None = None  # what the connected ssh runs with
+        self.lock = threading.Lock()
 
     # -- state ----------------------------------------------------------------
 
@@ -115,6 +132,59 @@ class Supervisor:
         self.kicked = True
         self.wake.set()
 
+    def _on_reload(self, signum, frame) -> None:
+        self.reload.set()
+
+    # -- live config changes ----------------------------------------------------
+
+    def _reloader(self) -> None:
+        while not self.stop.is_set():
+            self.reload.wait(1.0)
+            if self.reload.is_set() and not self.stop.is_set():
+                self.reload.clear()
+                self.apply_reload()
+
+    def _restart_ssh(self, why: str) -> None:
+        log.info("%s; reconnecting", why)
+        self.reconnect = True
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def apply_reload(self) -> None:
+        """Bring the running connection in line with the config, live where only forwards changed."""
+        with self.lock:
+            try:
+                new = self._resolve(self.live)
+            except ConfigError as e:
+                log.error("reload: %s", e)
+                return
+            if new is None:
+                log.warning("%s is no longer configured for this host; exiting", self.link_name)
+                self.stop.set()
+                self.wake.set()
+                if self.proc and self.proc.poll() is None:
+                    self.proc.terminate()
+                return
+            if self.live is None:
+                log.info("config reread; the next connection uses it")
+                return
+            (ocfg, old), (ncfg, link) = self.live, new
+            if ssh.tunnel_argv(old, ocfg.settings, self.control, False) != \
+                    ssh.tunnel_argv(link, ncfg.settings, self.control, False):  # fmt: skip
+                self._restart_ssh("ssh options changed")
+                return
+            gone = [f for f in old.forwards if f not in link.forwards]
+            added = [f for f in link.forwards if f not in old.forwards]
+            for op, fwds in (("cancel", gone), ("forward", added)):
+                for kind, spec in fwds:
+                    if err := ssh.forward_op(ncfg.settings, self.control, link.dst, op, kind, spec):
+                        self._restart_ssh(f"{op} {kind} {spec} failed ({err})")
+                        return
+                    log.info("%s %s %s", "added" if op == "forward" else "cancelled", kind, spec)
+            if not gone and not added:
+                log.info("config reread; nothing to change")
+            self.live = new
+
     # -- main loop ------------------------------------------------------------
 
     def _resolve(self, last: tuple[Config, Link] | None) -> tuple[Config, Link] | None:
@@ -133,6 +203,8 @@ class Supervisor:
         signal.signal(signal.SIGTERM, self._on_stop)
         signal.signal(signal.SIGINT, self._on_stop)
         signal.signal(signal.SIGUSR1, self._on_kick)
+        signal.signal(signal.SIGHUP, self._on_reload)
+        threading.Thread(target=self._reloader, name="reload", daemon=True).start()
         self.kicked = False
         failures = 0
         current: tuple[Config, Link] | None = None
@@ -160,9 +232,13 @@ class Supervisor:
                 gate(max(s.attempt_gap, FLOOR) * self.scale, self.gate_path, self.stop)
                 if self.stop.is_set():
                     break
-                att = self._attempt(link, s)
+                att = self._attempt(current)
                 if self.stop.is_set():
                     break
+                if self.reconnect:  # we ended it, to apply a config change: no backoff
+                    self.reconnect = False
+                    failures = 0
+                    continue
                 failures = 0 if att.uptime >= s.stable_after * self.scale else failures
                 failures += 1
                 delay = min(s.backoff_min * s.backoff_factor ** (failures - 1), s.backoff_max)
@@ -188,8 +264,10 @@ class Supervisor:
         log.info("stopped")
         return 0
 
-    def _attempt(self, link: Link, s) -> Attempt:
-        argv = ssh.tunnel_argv(link, s)
+    def _attempt(self, current: tuple[Config, Link]) -> Attempt:
+        cfg, link = current
+        self.control.unlink(missing_ok=True)  # a stale one (ssh was killed) would disable the master
+        argv = ssh.tunnel_argv(link, cfg.settings, self.control)
         log.debug("running %s", argv)
         att = Attempt()
         t0 = time.monotonic()
@@ -207,6 +285,8 @@ class Supervisor:
                 continue
             if line.startswith("Authenticated to"):
                 att.connected = True
+                with self.lock:
+                    self.live = current
                 log.info("connected: %s", line)
                 self._set(state="up", detail="", since=time.time())
                 continue
@@ -221,7 +301,9 @@ class Supervisor:
                 att.last_line = line
         att.rc = self.proc.wait()
         att.uptime = time.monotonic() - t0
-        self.proc = None
+        with self.lock:
+            self.proc = None
+            self.live = None
         return att
 
     def _explain(self, att: Attempt) -> str:

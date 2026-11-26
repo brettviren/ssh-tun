@@ -6,8 +6,9 @@ import functools
 import logging
 import re
 import subprocess
+from pathlib import Path
 
-from ssh_tun.config import Host, Link, Settings
+from ssh_tun.config import KINDS, Host, Link, Settings
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +29,12 @@ def tag_args(settings: Settings, tag: str) -> list[str]:
     return ["-P", tag] if version(settings.ssh) >= (9, 4) else []
 
 
-def base_argv(settings: Settings, extra: list[str] = ()) -> list[str]:
-    """ssh with options for an unattended connection of its own."""
+def base_argv(settings: Settings, extra: list[str] = (), control: Path | None = None) -> list[str]:
+    """ssh with options for an unattended connection of its own.
+
+    With ``control``, it is the master of a private control socket there,
+    which only ssh-tun uses (to add and cancel forwards live).
+    """
     opts = {
         "BatchMode": "yes",  # never prompt: fail, and back off
         "ConnectTimeout": settings.connect_timeout,
@@ -42,17 +47,33 @@ def base_argv(settings: Settings, extra: list[str] = ()) -> list[str]:
         "PermitLocalCommand": "no",
         "LogLevel": "VERBOSE",  # "Authenticated to ..." tells us when it's up
     }
+    if control:
+        opts["ControlMaster"], opts["ControlPath"] = "yes", str(control)
+        opts["ControlPersist"] = "no"  # stay in the foreground, whatever your ssh config persists
     argv = [settings.ssh]
     for k, v in opts.items():
         argv += ["-o", f"{k}={v}"]
     return argv + list(settings.ssh_options) + list(extra)
 
 
-def tunnel_argv(link: Link, settings: Settings) -> list[str]:
-    argv = base_argv(settings, link.tunnel.ssh_options)
+def tunnel_argv(link: Link, settings: Settings, control: Path | None = None, forwards: bool = True) -> list[str]:
+    """The link's ssh command; ``forwards=False`` leaves them out (to see whether only they changed)."""
+    argv = base_argv(settings, link.tunnel.ssh_options, control)
     argv[1:1] = ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes"]
     argv[1:1] = tag_args(settings, f"ssh-tun-{link.tunnel.name}")
-    return argv + link.forward_args() + [link.dst.ssh]
+    return argv + (link.forward_args() if forwards else []) + [link.dst.ssh]
+
+
+def forward_op(settings: Settings, control: Path, dst: Host, op: str, kind: str, spec: str) -> str | None:
+    """``ssh -O forward|cancel`` one forward on a running tunnel's master.  None if it worked, else why not."""
+    argv = [settings.ssh, "-o", "BatchMode=yes", "-o", f"ControlPath={control}", "-O", op, dict(KINDS)[kind], spec,
+            dst.ssh]  # fmt: skip
+    log.debug("running %s", argv)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return None if r.returncode == 0 else (r.stderr or r.stdout).strip() or f"exit {r.returncode}"
 
 
 def config_forwards(settings: Settings, dst: Host, tag: str = "") -> list[str]:
