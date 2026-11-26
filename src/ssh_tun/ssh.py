@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -11,6 +12,17 @@ from pathlib import Path
 from ssh_tun.config import KINDS, Host, Link, Settings
 
 log = logging.getLogger(__name__)
+
+
+def env() -> dict[str, str]:
+    """The environment for ssh-tun's ssh: never ask for anything through ssh-askpass.
+
+    BatchMode=yes stops prompts from our ssh, but not from the one a ProxyJump
+    starts, which would pop up ssh-askpass on your display at every retry
+    (e.g. for a key's passphrase when the agent has no keys).  The jump ssh
+    inherits this variable.
+    """
+    return {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
 
 
 @functools.cache
@@ -70,7 +82,7 @@ def forward_op(settings: Settings, control: Path, dst: Host, op: str, kind: str,
             dst.ssh]  # fmt: skip
     log.debug("running %s", argv)
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False, env=env())
     except (OSError, subprocess.TimeoutExpired) as e:
         return str(e)
     return None if r.returncode == 0 else (r.stderr or r.stdout).strip() or f"exit {r.returncode}"
@@ -115,7 +127,7 @@ def reclaim(link: Link, settings: Settings, ports: list[int]) -> str:
     script = RECLAIM_SH.format(ports=" ".join(str(p) for p in ports))
     log.debug("reclaim: %s", argv)
     try:
-        r = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=120, env=env())
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"reclaim failed: {e}"
     out = (r.stdout + r.stderr).strip()
@@ -149,7 +161,7 @@ def remote_listeners(dst: Host, settings: Settings, extra: list[str] = ()) -> tu
     """(your uid there, its TCP listeners), over one ssh connection."""
     argv = base_argv(settings, extra) + [dst.ssh, "id -u; ss -Hltne"]
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env())
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(str(e)) from None
     first, _, rest = r.stdout.partition("\n")

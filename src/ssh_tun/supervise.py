@@ -273,7 +273,7 @@ class Supervisor:
         t0 = time.monotonic()
         self._set(state="connecting", detail="", since=time.time())
         try:
-            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=ssh.env(),
                                          stderr=subprocess.PIPE, text=True, errors="replace")  # fmt: skip
         except OSError as e:
             att.last_line = f"can't run {argv[0]}: {e}"

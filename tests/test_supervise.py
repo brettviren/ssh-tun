@@ -22,6 +22,7 @@ case " $* " in
                echo "port 22001: killing stale 123 (sshd: me@notty)"; exit 0;;
 esac
 echo "$(date +%s.%N) $*" >> "$FAKE/attempts"
+echo "${SSH_ASKPASS_REQUIRE:-unset}" > "$FAKE/askpass"
 case "$(cat "$FAKE/mode")" in
   up)          echo 'Authenticated to w ([10.0.0.1]:22) using "publickey".' >&2; exec sleep 30;;
   remote-fail) echo 'Authenticated to w ([10.0.0.1]:22) using "publickey".' >&2
@@ -95,6 +96,7 @@ def test_args_and_state(fake):
     assert "-L 22001:localhost:22000 -R 22001:localhost:22000 w" in line
     assert "-P" not in line.split()  # OpenSSH 8.7 has no tags
     assert seen["state"] == "up" and seen["pid"] == os.getpid()
+    assert (fake / "askpass").read_text().strip() == "never"  # a ProxyJump's ssh won't pop up ssh-askpass
     assert len(attempts(fake)) == 1
 
 
