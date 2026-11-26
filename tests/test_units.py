@@ -41,18 +41,33 @@ def test_first_sync_enables_and_starts(tmp_path):
     assert s.calls == [("show", "-p", "Id,ActiveState,SubState,UnitFileState,MainPID", "--", *names)]
 
 
-def test_change_restarts_running_and_leaves_stopped_alone(tmp_path):
+def test_forward_change_reloads_running_and_leaves_stopped_alone(tmp_path):
     s = FakeSystemctl()
     sync(tmp_path, s)
     s.active.discard("ssh-tun-syncthing.wcgpu0.service")  # `ssh-tun down`
     s.calls.clear()
     text = example_text(tmp_path).replace('"22000 + 10*to_id', '"23000 + 10*to_id')
     changes = sync(tmp_path, s, text=text)
+    # only forwards changed: reloaded (ssh-tun run applies them live), not restarted
     assert changes == ["updated: ssh-tun-syncthing.hierocles.service",
-                       "restarted: ssh-tun-syncthing.hierocles.service",
+                       "reloaded: ssh-tun-syncthing.hierocles.service",
                        "updated: ssh-tun-syncthing.wcgpu0.service"]
+    assert ("reload", "ssh-tun-syncthing.hierocles.service") in s.calls
     assert "ssh-tun-syncthing.wcgpu0.service" not in s.active
     assert "23011:localhost:22000" in (units.unit_dir() / "ssh-tun-syncthing.wcgpu0.service").read_text()
+
+
+def test_other_change_restarts_running(tmp_path):
+    """Anything but forwards (here the ssh options) needs a new connection: restart."""
+    s = FakeSystemctl()
+    sync(tmp_path, s)
+    doc = tomlkit.parse(example_text(tmp_path))
+    doc["tunnels"]["http-proxy"]["ssh_options"] = ["-4"]
+    changes = sync(tmp_path, s, text=tomlkit.dumps(doc))
+    assert "restarted: ssh-tun-http-proxy.hierocles.service" in changes
+    assert not any(c.startswith("reloaded") for c in changes)
+    text = (units.unit_dir() / "ssh-tun-http-proxy.hierocles.service").read_text()
+    assert "ExecReload=/bin/kill -HUP $MAINPID" in text and "# base: " in text
 
 
 def test_remove_and_keep_changes(tmp_path):
@@ -78,6 +93,25 @@ def test_remove_and_keep_changes(tmp_path):
     assert f"disabled: {proxy}" in changes and f"enabled: {proxy}" in changes
     assert "PartOf=graphical-session.target" in (units.unit_dir() / proxy).read_text()
     assert proxy not in s.active
+
+
+def test_running_link_to_session_without_session_is_stopped(tmp_path):
+    """always -> session while no graphical session is up: stop it, don't restart it."""
+    s = FakeSystemctl()
+    sync(tmp_path, s)
+    proxy = "ssh-tun-http-proxy.hierocles.service"
+    assert proxy in s.active
+    doc = tomlkit.parse(example_text(tmp_path))
+    doc["tunnels"]["http-proxy"]["keep"] = "session"
+    changes = sync(tmp_path, s, text=tomlkit.dumps(doc))
+    assert f"stopped: {proxy}" in changes and f"restarted: {proxy}" not in changes
+    assert proxy not in s.active and proxy in s.enabled
+    # With the session up, a running session link whose forwards changed is reloaded.
+    s.session = True
+    s.active.add(proxy)
+    doc["tunnels"]["http-proxy"]["local"] = ["3129:localhost:3128"]
+    changes = sync(tmp_path, s, text=tomlkit.dumps(doc))
+    assert f"reloaded: {proxy}" in changes
 
 
 def test_session_started_when_session_is_up(tmp_path):

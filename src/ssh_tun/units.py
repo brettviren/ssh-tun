@@ -9,6 +9,7 @@ and deletes them to match the config.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -40,6 +41,12 @@ def _exec(argv: list[str]) -> str:
     return " ".join(shlex.quote(a).replace("%", "%%").replace("$", "$$") for a in argv)
 
 
+def base_digest(link: Link, cfg: Config) -> str:
+    """Everything about a link's unit but its forwards: when only those change, `run` applies them live."""
+    text = repr((ssh.tunnel_argv(link, cfg.settings, forwards=False), link.keep, link.tunnel.reclaim))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
 def link_unit(link: Link, cfg: Config, argv0: list[str]) -> str:
     keep = link.keep
     run = argv0 + ["--config", str(cfg.path), "--host", link.src.name, "-l", "info", "run", link.name]
@@ -48,6 +55,7 @@ def link_unit(link: Link, cfg: Config, argv0: list[str]) -> str:
         f"{MARK} from {cfg.path}; `ssh-tun sync` rewrites or removes it.",
         f"# keep: {keep}",
         f"# digest: {link.digest()}",
+        f"# base: {base_digest(link, cfg)}",
         f"# ssh: {shlex.join(ssh.tunnel_argv(link, cfg.settings))}",
         "",
         "[Unit]",
@@ -61,6 +69,8 @@ def link_unit(link: Link, cfg: Config, argv0: list[str]) -> str:
         "[Service]",
         "Type=exec",
         f"ExecStart={_exec(run)}",
+        "# HUP rereads the config; added or removed forwards go live without reconnecting.",
+        "ExecReload=/bin/kill -HUP $MAINPID",
         "Environment=PYTHONUNBUFFERED=1",
         "# `ssh-tun run` paces its own retries; this only covers ssh-tun itself failing.",
         "Restart=on-failure",
@@ -84,6 +94,11 @@ def watch_units(cfg: Config, argv0: list[str]) -> dict[str, str]:
 
 def _keep_of(text: str) -> str:
     m = re.search(r"^# keep: (\w+)$", text, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def _base_of(text: str) -> str:
+    m = re.search(r"^# base: (\w+)$", text, re.MULTILINE)
     return m.group(1) if m else ""
 
 
@@ -165,15 +180,21 @@ def sync(cfg: Config, host: Host, sysctl: Systemctl, argv0: list[str], dry_run: 
             enabled = False
         if lk.keep != "manual" and not enabled:
             do(u, "enabled", "enable", u)
-        if st.get("ActiveState") in ACTIVE:
-            do(u, "restarted", "restart", u)
-        elif lk.keep == "always" and old_keep != "always":
-            do(u, "started", "start", u)
-        elif lk.keep == "session" and old_keep != "session":
+        running = st.get("ActiveState") in ACTIVE
+        if lk.keep == "session" and (running or old_keep != "session"):
             if session_up is None:
                 session_up = sysctl.is_active("graphical-session.target")
-            if session_up:
-                do(u, "started", "start", u)
+            if not session_up:
+                # A session link runs only within a graphical session.
+                if running:
+                    do(u, "stopped", "stop", u)
+                continue
+        if running and (base := _base_of(have.get(u, ""))) and base == _base_of(want[u][0]):
+            do(u, "reloaded", "reload", u)  # only forwards changed: applied live
+        elif running:
+            do(u, "restarted", "restart", u)
+        elif lk.keep == "always" and old_keep != "always" or lk.keep == "session" and old_keep != "session":
+            do(u, "started", "start", u)
     return out + sync_ssh_include(cfg, host, dry_run)
 
 

@@ -123,8 +123,13 @@ That directory is on systemd's search path and, unlike
 
 - **New link:** writes the unit, enables it unless it's `manual`, and starts
   it if it's `always`.
-- **Changed link** (forwards, destination, ssh options or `keep`):
-  rewrites the unit and restarts it if it was running.
+- **Changed forwards only:** rewrites the unit and, if it is running,
+  reloads it. `ssh-tun run` then adds and cancels the forwards on the live
+  connection (`ssh -O forward` / `-O cancel` on a control socket of its own,
+  never shared with your sessions), so the link's other connections carry
+  on. If ssh refuses one (say its port is taken), it reconnects at once.
+- **Any other change** (destination, ssh options or `keep`): rewrites the
+  unit and restarts it if it was running.
 - **Removed link:** stops, disables and deletes the unit.
 - **Links you stopped with `down`** stay down until `up`, the next login, or
   a change to that link.
